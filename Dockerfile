@@ -1,8 +1,4 @@
-FROM python:3.12-alpine
+FROM node:22-alpine
 WORKDIR /app
 COPY . .
-CMD ["sh", "-c", "python -m http.server ${PORT:-10000} --bind 0.0.0.0"]
-
-
-
-
+CMD ["node", "server.js"]

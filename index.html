@@ -1601,6 +1601,7 @@
   .acc-submit:disabled{opacity:.45;cursor:not-allowed}
 
 </style>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
 </head>
 <body>
 
@@ -1625,20 +1626,8 @@
         <input id="accPassword" name="password" type="password" autocomplete="current-password" minlength="6" placeholder="Minimal 6 karakter" required>
       </div>
       <div class="captcha-box">
-        <label class="captcha-check" for="captchaCheck">
-          <input type="checkbox" id="captchaCheck">
-          <span>Saya bukan robot</span>
-          <span class="captcha-shield">Verifikasi<br>keamanan</span>
-        </label>
-        <div class="captcha-panel" id="captchaPanel">
-          <div class="captcha-q" id="captchaQuestion">Centang dulu untuk membuka tantangan.</div>
-          <div class="captcha-row">
-            <input id="captchaAnswer" inputmode="numeric" autocomplete="off" placeholder="Jawaban" aria-label="Jawaban verifikasi">
-            <button class="captcha-refresh" type="button" onclick="mpCaptchaNew()" title="Tantangan baru" aria-label="Tantangan baru">&#8635;</button>
-            <button class="captcha-verify" type="button" onclick="mpCaptchaAttempt()">Verifikasi</button>
-          </div>
-          <div class="captcha-state" id="captchaState">Selesaikan tantangan untuk mengaktifkan tombol.</div>
-        </div>
+        <div class="cf-turnstile" data-sitekey="0x4AAAAAAHDcqx8NLPZCJylp" data-theme="dark" data-callback="mpTurnstileOk" data-expired-callback="mpTurnstileReset" data-error-callback="mpTurnstileReset"></div>
+        <div class="captcha-state" id="captchaState">Selesaikan verifikasi untuk mengaktifkan tombol.</div>
       </div>
       <button class="acc-submit" id="accSubmit" type="submit" disabled>Login</button>
     </form>
@@ -2554,58 +2543,73 @@
 <script>
 
   /*MP_CORE_START*/
-  /* ==================== V3 CORE: AKUN, BATAS IP, HISTORY ====================
-     Catatan jujur (tugas website static): semua data ada di localStorage
-     browser ini karena hosting static tidak punya backend/database.
-     Batas 5 akun per IP dan hash password adalah simulasi client-side,
-     bukan keamanan server sungguhan. */
-  const MP_KEYS = { users:'mp_v3_users', ipCounts:'mp_v3_ip_counts', session:'mp_v3_session', history:'mp_v3_history' };
-  const MP_MAX_ACCOUNTS_PER_IP = 5;
+  /* Akun & history tersimpan di DB-Spotify (panel) lewat backend Render.
+     localStorage hanya cache history + token sesi, bukan sumber akun. */
+  const MP_KEYS = { session:'mp_v3_session', history:'mp_v3_history' };
   function mpStorage(){ try { return globalThis.localStorage; } catch(e){ return null; } }
   function mpRead(key, fallback){ try { const raw = mpStorage() && mpStorage().getItem(key); return raw ? JSON.parse(raw) : fallback; } catch(e){ return fallback; } }
   function mpWrite(key, value){ try { if (mpStorage()) mpStorage().setItem(key, JSON.stringify(value)); } catch(e){} }
   function mpNormUser(u){ return String(u||'').trim().toLowerCase(); }
-  async function mpHashPassword(password, salt){
-    const text = String(salt||'') + '::' + String(password||'');
-    try {
-      if (globalThis.crypto && crypto.subtle && globalThis.TextEncoder) {
-        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-        return 'sha256:' + Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
-      }
-    } catch(e){}
-    // Fallback sederhana bila crypto.subtle tidak tersedia (bukan SHA-256).
-    let h1=0x811c9dc5, h2=0x01000193;
-    for (let r=0;r<1000;r++) for (let i=0;i<text.length;i++){ h1=Math.imul(h1^text.charCodeAt(i),0x01000193)>>>0; h2=Math.imul(h2+text.charCodeAt(i)+r,0x85ebca6b)>>>0; }
-    return 'fallback:' + h1.toString(16).padStart(8,'0') + h2.toString(16).padStart(8,'0');
+  async function mpApi(pathname, opts){
+    opts = opts || {};
+    const headers = { 'Content-Type':'application/json' };
+    const sess = mpRead(MP_KEYS.session, null);
+    if (opts.auth && sess && sess.token) headers['Authorization'] = 'Bearer ' + sess.token;
+    let res;
+    try { res = await fetch(pathname, { method:opts.method||'GET', headers, body:opts.body?JSON.stringify(opts.body):undefined }); }
+    catch(e){ return { ok:false, error:'Tidak bisa konek ke server. Cek internet lalu coba lagi.' }; }
+    let j = {}; try { j = await res.json(); } catch(e){}
+    if (!res.ok && !j.error) j.error = 'Server error ('+res.status+'). Coba lagi.';
+    j._status = res.status;
+    return j;
   }
-  function mpMakeSalt(){ try { const a=new Uint8Array(12); crypto.getRandomValues(a); return Array.from(a).map(b=>b.toString(16).padStart(2,'0')).join(''); } catch(e){ return 'salt'+Date.now().toString(36)+Math.random().toString(36).slice(2,10); } }
-  async function mpRegister(username, password, ip){
+  async function mpRegister(username, password, ip, turnstileToken){
     const user = mpNormUser(username);
-    const addr = String(ip||'unknown') || 'unknown';
     if (!/^[a-z0-9_.-]{3,24}$/.test(user)) return { ok:false, error:'Username 3-24 karakter: huruf, angka, titik, strip, atau underscore.' };
     if (String(password||'').length < 6) return { ok:false, error:'Password minimal 6 karakter.' };
-    const users = mpRead(MP_KEYS.users, {});
-    if (users[user]) return { ok:false, error:'Username sudah dipakai. Silakan login atau pilih username lain.' };
-    const counts = mpRead(MP_KEYS.ipCounts, {});
-    if ((counts[addr]||0) >= MP_MAX_ACCOUNTS_PER_IP) return { ok:false, error:'Batas tercapai: alamat IP ini sudah membuat 5 akun. Tidak bisa daftar akun ke-6 dari IP yang sama.' };
-    const salt = mpMakeSalt();
-    users[user] = { username:user, salt, hash: await mpHashPassword(password, salt), ip:addr, createdAt:Date.now() };
-    counts[addr] = (counts[addr]||0) + 1;
-    mpWrite(MP_KEYS.users, users); mpWrite(MP_KEYS.ipCounts, counts);
-    const allHist = mpRead(MP_KEYS.history, {}); if (!allHist[user]) { allHist[user]={youtube:[],spotify:[],ai:{}}; mpWrite(MP_KEYS.history, allHist); }
-    return { ok:true, username:user };
+    const r = await mpApi('/api/register', { method:'POST', body:{ username:user, password:String(password), turnstileToken:turnstileToken||'' } });
+    return r.ok ? { ok:true, username:r.username||user } : r;
   }
-  async function mpLogin(username, password){
+  async function mpLogin(username, password, turnstileToken){
     const user = mpNormUser(username);
-    const rec = mpRead(MP_KEYS.users, {})[user];
-    if (!rec) return { ok:false, error:'Akun tidak ditemukan. Daftar dulu ya.' };
-    if ((await mpHashPassword(password, rec.salt)) !== rec.hash) return { ok:false, error:'Password salah. Coba lagi.' };
-    mpWrite(MP_KEYS.session, { username:user, at:Date.now() });
-    return { ok:true, username:user };
+    const r = await mpApi('/api/login', { method:'POST', body:{ username:user, password:String(password||''), turnstileToken:turnstileToken||'' } });
+    if (!r.ok) return r;
+    mpWrite(MP_KEYS.session, { username:r.username||user, token:r.token||'', at:Date.now() });
+    await mpPullHistory();
+    return { ok:true, username:r.username||user };
   }
-  function mpGetSession(){ const s = mpRead(MP_KEYS.session, null); return (s && s.username) ? s.username : null; }
-  function mpClearSession(){ try { if (mpStorage()) mpStorage().removeItem(MP_KEYS.session); } catch(e){} }
+  function mpGetSession(){ const s = mpRead(MP_KEYS.session, null); return (s && s.username && s.token) ? s.username : null; }
+  function mpClearSession(){ mpApi('/api/logout',{method:'POST',auth:true}); try { if (mpStorage()) mpStorage().removeItem(MP_KEYS.session); } catch(e){} }
   function mpHistBucket(user){ const all=mpRead(MP_KEYS.history,{}); if(!all[user]) all[user]={youtube:[],spotify:[],ai:{}}; if(!all[user].ai) all[user].ai={}; return {all, bucket:all[user]}; }
+  let mpPushTimer = null;
+  function mpPushHistory(){
+    const user = mpGetSession(); if (!user) return;
+    clearTimeout(mpPushTimer);
+    mpPushTimer = setTimeout(async () => {
+      const bucket = mpHistBucket(user).bucket;
+      await mpApi('/api/history', { method:'PUT', auth:true, body:{ history:bucket } });
+    }, 800);
+  }
+  async function mpPullHistory(){
+    const user = mpGetSession(); if (!user) return;
+    const r = await mpApi('/api/history', { auth:true });
+    if (!r.ok || !r.history) return;
+    const {all, bucket} = mpHistBucket(user);
+    for (const type of ['youtube','spotify']) {
+      const seen = new Set(); const merged = [];
+      for (const it of [...(r.history[type]||[]), ...(bucket[type]||[])]) {
+        const k = String(it.id||it.title); if (seen.has(k)) continue; seen.add(k); merged.push(it);
+      }
+      bucket[type] = merged.slice(0,50);
+    }
+    bucket.ai = bucket.ai || {};
+    for (const m of Object.keys(r.history.ai||{})) {
+      if ((r.history.ai[m]||[]).length >= (bucket.ai[m]||[]).length) bucket.ai[m] = r.history.ai[m];
+    }
+    mpWrite(MP_KEYS.history, all);
+    if (typeof mpRenderHistory==='function') mpRenderHistory();
+    mpPushHistory();
+  }
   function mpAddHistory(user, type, item){
     if (!user || !item || !item.title) return;
     const {all, bucket} = mpHistBucket(user);
@@ -2614,19 +2618,12 @@
     bucket[type] = bucket[type].filter(x=>String(x.id||x.title)!==key);
     bucket[type].unshift({ id:item.id||'', title:String(item.title).slice(0,180), sub:String(item.sub||'').slice(0,120), thumb:item.thumb||'', at:Date.now() });
     bucket[type] = bucket[type].slice(0,50);
-    mpWrite(MP_KEYS.history, all);
+    mpWrite(MP_KEYS.history, all); mpPushHistory();
   }
   function mpGetHistory(user){ if(!user) return {youtube:[],spotify:[],ai:{}}; const b=mpHistBucket(user).bucket; return { youtube:b.youtube||[], spotify:b.spotify||[], ai:b.ai||{} }; }
-  function mpClearHistory(user){ if(!user) return; const all=mpRead(MP_KEYS.history,{}); all[user]={youtube:[],spotify:[],ai:{}}; mpWrite(MP_KEYS.history, all); }
-  function mpSaveAiChat(user, modelId, messages){ if(!user||!modelId) return; const {all,bucket}=mpHistBucket(user); bucket.ai[modelId]=(messages||[]).slice(-100); mpWrite(MP_KEYS.history, all); }
+  function mpClearHistory(user){ if(!user) return; const all=mpRead(MP_KEYS.history,{}); all[user]={youtube:[],spotify:[],ai:{}}; mpWrite(MP_KEYS.history, all); mpPushHistory(); }
+  function mpSaveAiChat(user, modelId, messages){ if(!user||!modelId) return; const {all,bucket}=mpHistBucket(user); bucket.ai[modelId]=(messages||[]).slice(-60); mpWrite(MP_KEYS.history, all); mpPushHistory(); }
   function mpLoadAiChat(user, modelId){ if(!user||!modelId) return []; const msgs=mpGetHistory(user).ai[modelId]; return Array.isArray(msgs)?msgs.slice():[]; }
-  async function mpFetchIp(){
-    try {
-      const ctrl = new AbortController(); const t=setTimeout(()=>ctrl.abort(),4000);
-      const res = await fetch('https://api.ipify.org?format=json', { signal:ctrl.signal }); clearTimeout(t);
-      const j = await res.json(); return (j && j.ip) ? String(j.ip) : 'unknown';
-    } catch(e){ return 'unknown'; }
-  }
   const mpDebounceTimers = {};
   function mpDebounced(key, fn, ms){ clearTimeout(mpDebounceTimers[key]); mpDebounceTimers[key]=setTimeout(fn, ms||350); }
   /*MP_CORE_END*/
@@ -4122,103 +4119,20 @@
   });
 
 
-  /* ================= VERIFIKASI "SAYA BUKAN ROBOT" =================
-     Captcha client-side untuk static hosting: menahan bot sederhana/spam form.
-     Bukan reCAPTCHA/Turnstile server (butuh site key + backend verifikasi). */
-  var MPCaptchaLogic = (function(){
-    function makeChallenge(rng){
-      rng = rng || Math.random;
-      var ops = ['+','-','x'];
-      var op = ops[Math.floor(rng()*3)];
-      var a, b, answer;
-      if (op === 'x'){ a = 2+Math.floor(rng()*8); b = 2+Math.floor(rng()*8); answer = a*b; }
-      else if (op === '-'){ a = 5+Math.floor(rng()*40); b = 1+Math.floor(rng()*a); answer = a-b; }
-      else { a = 3+Math.floor(rng()*45); b = 3+Math.floor(rng()*45); answer = a+b; }
-      return { a:a, b:b, op:op, answer:answer, question:'Berapa hasil dari '+a+' '+op+' '+b+'?' };
-    }
-    function createState(){ return { checked:false, verified:false, challenge:null }; }
-    function open(state, rng){ state.checked = true; state.verified = false; state.challenge = makeChallenge(rng); return state; }
-    function attempt(state, input, rng){
-      if (!state.checked || !state.challenge) return { ok:false, error:'Centang "Saya bukan robot" dulu.' };
-      var val = parseInt(String(input).trim(), 10);
-      if (String(input).trim() === '' || isNaN(val)) return { ok:false, error:'Isi jawaban verifikasi dulu.' };
-      if (val === state.challenge.answer){ state.verified = true; return { ok:true }; }
-      state.verified = false;
-      state.challenge = makeChallenge(rng); /* tantangan berganti tiap gagal */
-      return { ok:false, error:'Jawaban salah, coba tantangan baru ini.' };
-    }
-    function canSubmit(state){ return !!(state && state.verified); }
-    function reset(state){ state.checked = false; state.verified = false; state.challenge = null; return state; }
-    return { makeChallenge:makeChallenge, createState:createState, open:open, attempt:attempt, canSubmit:canSubmit, reset:reset };
-  })();
-  var mpCaptchaState = MPCaptchaLogic.createState();
+    /* Turnstile: token diverifikasi server-side di DB-Spotify. */
+  let mpTurnstileToken = '';
+  function mpTurnstileOk(token){ mpTurnstileToken = token||''; mpCaptchaSync(); }
+  function mpTurnstileReset(){ mpTurnstileToken = ''; mpCaptchaSync(); }
   function mpCaptchaSync(){
-    var check = document.getElementById('captchaCheck');
-    var panel = document.getElementById('captchaPanel');
-    var q = document.getElementById('captchaQuestion');
-    var st = document.getElementById('captchaState');
-    var btn = document.getElementById('accSubmit');
-    if (!check || !panel) return;
-    check.checked = mpCaptchaState.checked || mpCaptchaState.verified;
-    panel.classList.toggle('show', mpCaptchaState.checked && !mpCaptchaState.verified);
-    if (mpCaptchaState.challenge) q.innerHTML = 'Selesaikan tantangan ini: <b>' + mpCaptchaState.challenge.a + ' ' + mpCaptchaState.challenge.op + ' ' + mpCaptchaState.challenge.b + ' = ?</b>';
-    if (mpCaptchaState.verified){ st.textContent = 'Verifikasi berhasil. Kamu bukan robot.'; st.className = 'captcha-state ok'; }
-    btn.disabled = !MPCaptchaLogic.canSubmit(mpCaptchaState);
+    const btn=document.getElementById('accSubmit');
+    const st=document.getElementById('captchaState');
+    if (btn) btn.disabled = !mpTurnstileToken;
+    if (st){ st.textContent = mpTurnstileToken ? 'Verifikasi berhasil. Kamu bukan robot.' : 'Selesaikan verifikasi untuk mengaktifkan tombol.'; st.className = 'captcha-state' + (mpTurnstileToken ? ' ok' : ''); }
   }
-  function mpCaptchaNew(){
-    if (!mpCaptchaState.checked) mpCaptchaState.checked = true;
-    mpCaptchaState.verified = false;
-    mpCaptchaState.challenge = MPCaptchaLogic.makeChallenge();
-    document.getElementById('captchaAnswer').value = '';
-    var st = document.getElementById('captchaState');
-    st.textContent = 'Tantangan baru. Selesaikan untuk mengaktifkan tombol.'; st.className = 'captcha-state';
-    mpCaptchaSync();
-    document.getElementById('captchaAnswer').focus();
-  }
-  function mpCaptchaAttempt(){
-    var input = document.getElementById('captchaAnswer');
-    var r = MPCaptchaLogic.attempt(mpCaptchaState, input.value);
-    var st = document.getElementById('captchaState');
-    if (!r.ok){
-      input.value = '';
-      st.textContent = r.error; st.className = 'captcha-state err';
-      mpCaptchaSync();
-      if (mpCaptchaState.checked) input.focus();
-      return false;
-    }
-    mpCaptchaSync();
-    return true;
-  }
-  function mpCaptchaReset(){
-    MPCaptchaLogic.reset(mpCaptchaState);
-    var input = document.getElementById('captchaAnswer');
-    if (input) input.value = '';
-    var st = document.getElementById('captchaState');
-    if (st){ st.textContent = 'Selesaikan tantangan untuk mengaktifkan tombol.'; st.className = 'captcha-state'; }
-    mpCaptchaSync();
-  }
-  (function mpCaptchaInit(){
-    var check = document.getElementById('captchaCheck');
-    var input = document.getElementById('captchaAnswer');
-    if (!check) return;
-    check.addEventListener('change', function(){
-      if (check.checked){
-        MPCaptchaLogic.open(mpCaptchaState);
-        var st = document.getElementById('captchaState');
-        st.textContent = 'Selesaikan tantangan untuk mengaktifkan tombol.'; st.className = 'captcha-state';
-        mpCaptchaSync();
-        input.focus();
-      } else {
-        mpCaptchaReset();
-      }
-    });
-    input.addEventListener('keydown', function(e){
-      if (e.key === 'Enter'){ e.preventDefault(); mpCaptchaAttempt(); }
-    });
-    mpCaptchaSync();
-  })();
+  function mpCaptchaReset(){ mpTurnstileToken=''; try{ if(window.turnstile) turnstile.reset(); }catch(e){} mpCaptchaSync(); }
+  function mpCaptchaNew(){ mpCaptchaReset(); }
 
-  /* ==================== V3 UI: LOGIN, LOGOUT, HISTORY ==================== */
+/* ==================== V3 UI: LOGIN, LOGOUT, HISTORY ==================== */
   let mpAuthMode = 'login';
   function mpSetAuthMode(mode){
     mpAuthMode = mode;
@@ -4300,15 +4214,14 @@
   }
   document.getElementById('accForm').addEventListener('submit', async (e)=>{
     e.preventDefault();
-    if (!MPCaptchaLogic.canSubmit(mpCaptchaState)) { mpAuthMsg('Selesaikan verifikasi "Saya bukan robot" dulu.'); return; }
+    if (!mpTurnstileToken) { mpAuthMsg('Selesaikan verifikasi Turnstile dulu.'); return; }
     const btn=document.getElementById('accSubmit');
     const username=document.getElementById('accUsername').value;
     const password=document.getElementById('accPassword').value;
     btn.disabled=true; mpAuthMsg(mpAuthMode==='register' ? 'Mendaftarkan akun...' : 'Memeriksa akun...');
     try {
       if (mpAuthMode==='register') {
-        const ip=await mpFetchIp();
-        const r=await mpRegister(username, password, ip);
+        const r=await mpRegister(username, password, null, mpTurnstileToken);
         if (!r.ok) { mpAuthMsg(r.error); mpCaptchaNew(); return; }
         // Daftar TIDAK langsung masuk: tidak ada sesi dibuat, user login terpisah.
         mpClearSession();
@@ -4319,18 +4232,18 @@
         document.getElementById('accPassword').focus();
         return;
       } else {
-        const r=await mpLogin(username, password);
+        const r=await mpLogin(username, password, mpTurnstileToken);
         if (!r.ok) { mpAuthMsg(r.error); mpCaptchaNew(); return; }
         mpAuthMsg('Login berhasil. Selamat datang, '+r.username+'!', true);
       }
       document.getElementById('accPassword').value='';
       mpCaptchaReset();
       setTimeout(mpAfterLogin, 350);
-    } finally { btn.disabled=!MPCaptchaLogic.canSubmit(mpCaptchaState); }
+    } finally { mpCaptchaSync(); }
   });
   (function mpInitAuth(){
     mpUpdateAccountBar(); mpRenderHistory();
-    if (mpGetSession()) document.getElementById('accountGate').classList.add('hidden');
+    if (mpGetSession()) { document.getElementById('accountGate').classList.add('hidden'); mpPullHistory(); }
   })();
 
 
